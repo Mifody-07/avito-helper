@@ -4,8 +4,9 @@ JavaScript-скрипт для Tampermonkey, который добавляет �
 
 ## Установка
 
-1. Вставьте код `avito-helper.user.js` в Tampermonkey и сохраните.
-2. Откройте поиск Авито - панель «Цены» появится слева внизу.
+1. [Установите Tampermonkey](https://www.tampermonkey.net/), если его ещё нет.
+2. [Установите «Авито: помощник»](https://raw.githubusercontent.com/Mifody-07/avito-helper/main/avito-helper.user.js) и подтвердите установку в Tampermonkey.
+3. Откройте поиск Авито - панель «Цены» появится слева внизу.
 
 ## Режимы
 
