@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Авито: помощник
 // @namespace    avito-helper-userscript
-// @version      0.14.1
-// @description  Помощник для покупки и продажи на Авито: подсказки по цене, фильтры, быстрый просмотр объявлений и экспорт в CSV.
+// @version      0.14.2
+// @description  Помощник для покупки и продажи на Авито: подсказки по цене, фильтры, быстрый просмотр объявлений и экспорт в Excel и CSV.
 // @match        https://www.avito.ru/*
 // @noframes
 // @run-at       document-idle
@@ -450,7 +450,8 @@
       <label title="Проверяется начало описания, которое Авито показывает в списке объявлений">Не учитывать, если в описании есть:<textarea rows="1" data-f="excDesc" placeholder="например: не работает, не включается, на запчасти">${esc(f.excDesc || '')}</textarea></label>
       <div class="btns">
         ${moreButton()}
-        <button data-a="csv" title="Скачать список объявлений с ценами и ссылками — открывается в Excel">Скачать таблицу</button>
+        <button data-a="xlsx" title="Скачать готовую таблицу Excel">Скачать Excel</button>
+        <button data-a="csv" title="Скачать данные в CSV">CSV</button>
         ${descButton(items, f)}
       </div>
       <div class="msg">${esc(message)}</div>`;
@@ -479,7 +480,8 @@
       sum.innerHTML = `<span class="fchip" title="Показаны только объявления ${esc(selLabel.range)} (${selLabel.n} шт)${hasNextPage() ? ' из загруженных страниц; есть ещё — «Загрузить ещё страницу»' : ''}. Нажмите, чтобы показать все."><span>${esc(selLabel.range)}</span><i>✕</i></span>`;
     } else sum.innerHTML = stats.n ? `<span class="med">медиана ${fmt(stats.med)} ₽</span>` : '';
     win.classList.toggle('filtered', !!selLabel);   // при фильтре в раскрытой шапке вместо «Цены» — плашка фильтра
-    body.querySelector('[data-a="csv"]').addEventListener('click', () => exportItems(items));
+    body.querySelector('[data-a="xlsx"]').addEventListener('click', () => exportItems(items, 'xlsx'));
+    body.querySelector('[data-a="csv"]').addEventListener('click', () => exportItems(items, 'csv'));
     const db = body.querySelector('[data-a="desc"]');
     if (db) db.addEventListener('click', () => descRun ? (descRun.stop = true) : checkDescs());
     applyDim(items);
@@ -792,21 +794,88 @@
     }
   }
 
-  function download(name, text) {
+  function download(name, blob) {
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob(['﻿' + text], { type: 'text/csv;charset=utf-8' }));
+    a.href = URL.createObjectURL(blob);
     a.download = name; a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
   }
-  const csvCell = v => /[;"\n]/.test(String(v)) ? '"' + String(v).replace(/"/g, '""') + '"' : String(v);
-  const csv = rows => rows.map(r => r.map(csvCell).join(';')).join('\r\n');
+  // Текст всегда в кавычках: запятые и переносы внутри поля не разделяют ячейки.
+  const csvCell = v => typeof v === 'number' ? String(v) : '"' + String(v).replace(/"/g, '""') + '"';
+  const csv = rows => rows.map(r => r.map(csvCell).join(',')).join('\r\n');
+
+  // XLSX состоит из XML-файлов в ZIP. Записываем их без сжатия и без внешних библиотек.
+  function zipFiles(files) {
+    const encoder = new TextEncoder(), chunks = [], directory = [];
+    const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
+      for (let bit = 0; bit < 8; bit++) i = (i >>> 1) ^ ((i & 1) ? 0xedb88320 : 0);
+      return i;
+    });
+    const record = (size, words, dwords) => {
+      const view = new DataView(new ArrayBuffer(size));
+      for (const [at, n] of words) view.setUint16(at, n, true);
+      for (const [at, n] of dwords) view.setUint32(at, n, true);
+      return view.buffer;
+    };
+    let offset = 0, directorySize = 0;
+    for (const [path, content] of Object.entries(files)) {
+      const name = encoder.encode(path), bytes = encoder.encode(content);
+      let crc = 0xffffffff;
+      for (const b of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ b) & 255];
+      crc ^= 0xffffffff;
+      chunks.push(record(30, [[4, 20], [12, 33], [26, name.length]], [[0, 0x04034b50], [14, crc], [18, bytes.length], [22, bytes.length]]), name, bytes);
+      directory.push(record(46, [[4, 20], [6, 20], [14, 33], [28, name.length]], [[0, 0x02014b50], [16, crc], [20, bytes.length], [24, bytes.length], [42, offset]]), name);
+      offset += 30 + name.length + bytes.length;
+      directorySize += 46 + name.length;
+    }
+    const count = directory.length / 2;
+    const end = record(22, [[8, count], [10, count]], [[0, 0x06054b50], [12, directorySize], [16, offset]]);
+    return new Blob([...chunks, ...directory, end], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+
+  function xlsx(rows) {
+    const sheetNS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+    const relNS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+    const rels = entries => `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${entries.map(([id, type, target]) => `<Relationship Id="${id}" Type="${relNS}/${type}" Target="${target}"/>`).join('')}</Relationships>`;
+    // Inline-строки сохраняют исходный текст, не превращая его в формулы.
+    const xmlText = v => esc(String(v).toWellFormed().replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\uFFFE\uFFFF]/g, '')
+      .replace(/_x[\da-f]{4}_/gi, s => '_x005F' + s)).replace(/\r/g, '&#13;');
+    const data = rows.map((row, i) => `<row r="${i + 1}"${i ? ' ht="32" customHeight="1"' : ''}>${row.map((v, j) => {
+      const ref = `${'ABCDEF'[j]}${i + 1}`;
+      if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${ref}" s="3"><v>${v}</v></c>`;
+      const style = i === 0 ? 1 : j === 0 || j === 5 ? 2 : 0;
+      return `<c r="${ref}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${xmlText(v)}</t></is></c>`;
+    }).join('')}</row>`).join('');
+    const cols = [42, 14, 14, 28, 38, 65].map((width, i) => `<col min="${i + 1}" max="${i + 1}" width="${width}" customWidth="1"/>`).join('');
+    return zipFiles({
+      '[Content_Types].xml': '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+      '_rels/.rels': rels([['rId1', 'officeDocument', 'xl/workbook.xml']]),
+      'xl/workbook.xml': `<workbook xmlns="${sheetNS}" xmlns:r="${relNS}"><bookViews><workbookView/></bookViews><sheets><sheet name="Объявления" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+      'xl/_rels/workbook.xml.rels': rels([['rId1', 'worksheet', 'worksheets/sheet1.xml'], ['rId2', 'styles', 'styles.xml']]),
+      'xl/styles.xml': `<styleSheet xmlns="${sheetNS}">
+        <fonts count="2"><font><sz val="11"/><name val="Arial"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Arial"/></font></fonts>
+        <fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF25476A"/><bgColor indexed="64"/></patternFill></fill></fills>
+        <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+        <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+        <cellXfs count="4">
+          <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top"/></xf>
+          <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/>
+          <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>
+          <xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="top"/></xf>
+        </cellXfs>
+        <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+      </styleSheet>`,
+      'xl/worksheets/sheet1.xml': `<worksheet xmlns="${sheetNS}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols>${cols}</cols><sheetData>${data}</sheetData><autoFilter ref="A1:F${rows.length}"/></worksheet>`,
+    });
+  }
   const today = () => new Date().toISOString().slice(0, 10);
   const fileSafe = s => s.replace(/[^\p{L}\p{N}]+/gu, '_').replace(/^_|_$/g, '').slice(0, 60) || 'avito';
 
-  function exportItems(items) {
+  function exportItems(items, format) {
     const rows = [['Название', 'Цена', 'В расчёте', 'Причина', 'Ссылка', 'Описание (начало)']];
     for (const it of items) rows.push([it.title, it.price || '', it.reason ? 'нет' : 'да', it.reason, it.url, it.desc]);
-    download(`avito_${fileSafe(queryKey())}_${today()}.csv`, csv(rows));
+    const blob = format === 'xlsx' ? xlsx(rows) : new Blob(['\uFEFF', csv(rows)], { type: 'text/csv;charset=utf-8' });
+    download(`avito_${fileSafe(queryKey())}_${today()}.${format}`, blob);
   }
 
 
